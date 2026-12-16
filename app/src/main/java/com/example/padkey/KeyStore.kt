@@ -43,6 +43,9 @@ class KeyStore(private val ctx: Context) {
     var haptic = true
     var autoRepeat = false
     var sourceIdx = 0
+    var hud = false
+    var hudX = 0
+    var pingHost = "1.1.1.1:443"
 
     init { reload() }
 
@@ -59,6 +62,9 @@ class KeyStore(private val ctx: Context) {
             haptic = o.optBoolean("haptic", true)
             autoRepeat = o.optBoolean("repeat", false)
             sourceIdx = o.optInt("src", 0)
+            hud = o.optBoolean("hud", false)
+            hudX = o.optInt("hudx", 0)
+            pingHost = o.optString("ph", "1.1.1.1:443")
             val ps = o.getJSONArray("profiles")
             for (i in 0 until ps.length()) {
                 val po = ps.getJSONObject(i)
@@ -80,6 +86,7 @@ class KeyStore(private val ctx: Context) {
         if (profiles.isEmpty()) profiles.add(Profile("Default"))
         cur = cur.coerceIn(0, profiles.size - 1)
         sourceIdx = sourceIdx.coerceIn(0, SOURCES.size - 1)
+        if (pingHost.isBlank()) pingHost = "1.1.1.1:443"
     }
 
     fun save() {
@@ -97,6 +104,7 @@ class KeyStore(private val ctx: Context) {
         }
         val o = JSONObject().put("cur", cur).put("opacity", opacity).put("scale", scale)
             .put("haptic", haptic).put("repeat", autoRepeat).put("src", sourceIdx)
+            .put("hud", hud).put("hudx", hudX).put("ph", pingHost)
             .put("profiles", ps)
         sp.edit().putString("data", o.toString()).apply()
     }
