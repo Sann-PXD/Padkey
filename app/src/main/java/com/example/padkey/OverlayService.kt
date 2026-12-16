@@ -10,12 +10,16 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -29,7 +33,10 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -62,6 +69,49 @@ class OverlayService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
 
+    // ---- HUD FPS & Ping ----
+    private var hud: TextView? = null
+    private var hudLp: WLP? = null
+
+    @Volatile
+    private var hudOn = false
+
+    @Volatile
+    private var pingMs = -1
+    private var hudTickCount = 0
+    private val hudBusy = AtomicBoolean(false)
+    private val pingBusy = AtomicBoolean(false)
+    private val hudWorker = Executors.newSingleThreadExecutor()
+    private val pingWorker = Executors.newSingleThreadExecutor()
+
+    private val hudTick = object : Runnable {
+        override fun run() {
+            if (!hudOn) return
+            if (hudBusy.compareAndSet(false, true)) {
+                hudWorker.execute {
+                    try {
+                        val r = ShizukuShell.fps()
+                        val v = r?.substringBefore('|')?.toIntOrNull() ?: -1
+                        handler.post { updateHud(v) }
+                    } finally {
+                        hudBusy.set(false)
+                    }
+                }
+            }
+            hudTickCount++
+            if (hudTickCount % 2 == 1 && pingBusy.compareAndSet(false, true)) {
+                pingWorker.execute {
+                    try {
+                        pingMs = measurePing()
+                    } finally {
+                        pingBusy.set(false)
+                    }
+                }
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,6 +124,7 @@ class OverlayService : Service() {
             if (root != null) {
                 store.reload()
                 rebuildKeys()
+                applyHud()
             }
             return START_STICKY
         }
@@ -90,16 +141,21 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         running = false
+        hudOn = false
         handler.removeCallbacksAndMessages(null)
         if (root != null) {
             releaseAll()
             removeWin(root)
             removeWin(picker)
             removeWin(menu)
+            removeWin(hud)
+            hud = null
             for (v in freeViews.values) removeWin(v)
             freeViews.clear()
         }
         worker.shutdown()
+        hudWorker.shutdown()
+        pingWorker.shutdown()
         super.onDestroy()
     }
 
@@ -195,8 +251,108 @@ class OverlayService : Service() {
         if (now - lastWarn > 2000) {
             lastWarn = now
             ShizukuShell.connect(applicationContext)
-            toast("Shizuku belum siap / layanan belum tersambung")
+            if (!ShizukuShell.ready()) {
+                toast("Shizuku belum aktif / belum diizinkan")
+            } else {
+                toast("Layanan tombol belum tersambung. Buka PadKey lalu ketuk Hubungkan ulang.")
+            }
         }
+    }
+
+    // ---------- HUD FPS & Ping ----------
+    private fun applyHud() {
+        val want = store.hud
+        if (want && hud == null) {
+            val tv = TextView(this)
+            tv.textSize = 12f
+            tv.typeface = Typeface.MONOSPACE
+            tv.setTextColor(Color.WHITE)
+            tv.setPadding(dpi(8), dpi(3), dpi(8), dpi(3))
+            tv.background = bg(0x99000000.toInt(), 6)
+            tv.text = "FPS --   PING --"
+            val p = WLP(
+                WLP.WRAP_CONTENT, WLP.WRAP_CONTENT, WLP.TYPE_APPLICATION_OVERLAY,
+                WLP.FLAG_NOT_FOCUSABLE or WLP.FLAG_NOT_TOUCHABLE or
+                    WLP.FLAG_LAYOUT_IN_SCREEN or WLP.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            p.gravity = Gravity.TOP or Gravity.START
+            p.x = dpi(6 + store.hudX)
+            p.y = dpi(6)
+            if (Build.VERSION.SDK_INT >= 28) {
+                p.layoutInDisplayCutoutMode = WLP.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            wm.addView(tv, p)
+            hud = tv
+            hudLp = p
+            hudOn = true
+            hudTickCount = 0
+            handler.post(hudTick)
+        } else if (!want && hud != null) {
+            hudOn = false
+            handler.removeCallbacks(hudTick)
+            removeWin(hud)
+            hud = null
+            hudLp = null
+        } else if (want && hud != null) {
+            val p = hudLp
+            if (p != null) {
+                p.x = dpi(6 + store.hudX)
+                try {
+                    wm.updateViewLayout(hud, p)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun measurePing(): Int {
+        val hp = store.pingHost.trim()
+        val host = hp.substringBeforeLast(':', hp)
+        val port = hp.substringAfterLast(':', "").toIntOrNull() ?: 443
+        val s = Socket()
+        return try {
+            val addr = InetSocketAddress(host, port)
+            val t0 = System.nanoTime()
+            s.connect(addr, 1500)
+            ((System.nanoTime() - t0) / 1_000_000L).toInt()
+        } catch (_: Throwable) {
+            -1
+        } finally {
+            try {
+                s.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun SpannableStringBuilder.addColored(t: String, c: Int) {
+        val s = length
+        append(t)
+        setSpan(ForegroundColorSpan(c), s, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
+    private fun updateHud(fps: Int) {
+        val v = hud ?: return
+        val sb = SpannableStringBuilder()
+        sb.addColored("FPS ", 0xFFE0E0E0.toInt())
+        val fc = when {
+            fps < 0 -> 0xFFBDBDBD.toInt()
+            fps >= 55 -> 0xFF66BB6A.toInt()
+            fps >= 30 -> 0xFFFFCA28.toInt()
+            else -> 0xFFEF5350.toInt()
+        }
+        sb.addColored(if (fps >= 0) fps.toString() else "--", fc)
+        sb.addColored("   PING ", 0xFFE0E0E0.toInt())
+        val p = pingMs
+        val pc = when {
+            p < 0 -> 0xFFBDBDBD.toInt()
+            p < 60 -> 0xFF66BB6A.toInt()
+            p < 120 -> 0xFFFFCA28.toInt()
+            else -> 0xFFEF5350.toInt()
+        }
+        sb.addColored(if (p >= 0) "$p ms" else "--", pc)
+        v.text = sb
     }
 
     // ---------- bubble + panel ----------
@@ -262,6 +418,7 @@ class OverlayService : Service() {
         attachDrag(bubble)
         wm.addView(r, lp)
         rebuildKeys()
+        applyHud()
     }
 
     @SuppressLint("ClickableViewAccessibility")
