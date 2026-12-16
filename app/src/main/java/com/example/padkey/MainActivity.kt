@@ -72,6 +72,10 @@ class MainActivity : Activity() {
             if (!ShizukuShell.binderAlive()) toast("Buka aplikasi Shizuku dan jalankan dulu")
             else Shizuku.requestPermission(1)
         })
+        box.addView(btn("Hubungkan ulang layanan tombol") {
+            ShizukuShell.reset(applicationContext)
+            box.postDelayed({ refresh() }, 1500)
+        })
         box.addView(btn("Sumber input: ${KeyStore.SOURCES[st.sourceIdx].first}\n(ketuk untuk ganti)") {
             edit { it.sourceIdx = (it.sourceIdx + 1) % KeyStore.SOURCES.size }
             render()
@@ -113,6 +117,23 @@ class MainActivity : Activity() {
         sw("Getar saat tombol ditekan", st.haptic) { c -> edit { it.haptic = c } }
         sw("Auto-ulang saat tombol ditahan", st.autoRepeat) { c -> edit { it.autoRepeat = c } }
 
+        box.addView(tv("\nFPS & Ping (pojok kiri atas)", 16f))
+        sw("Tampilkan FPS & Ping", st.hud) { c -> edit { it.hud = c } }
+        slider("Geser dari kiri (hindari notch)", 0, 120, st.hudX, " dp") { v -> edit { it.hudX = v } }
+        box.addView(btn("Server ping: ${st.pingHost}\n(ketuk untuk ganti, format host:port)") {
+            ask("Server ping (host:port)", st.pingHost) { n ->
+                edit { it.pingHost = n }
+                render()
+            }
+        })
+        box.addView(
+            tv(
+                "FPS dibaca dari SurfaceFlinger lewat Shizuku, jadi Shizuku harus aktif. " +
+                    "Ping = waktu sambung TCP ke server di atas. Overlay ini tembus sentuhan.",
+                12f
+            )
+        )
+
         box.addView(tv("", 8f))
         box.addView(btn("Mulai") { start() })
         box.addView(btn("Berhenti") { stopService(Intent(this, OverlayService::class.java)) })
@@ -149,7 +170,11 @@ class MainActivity : Activity() {
             ShizukuShell.binderAlive() -> "⚠️ belum diizinkan"
             else -> "❌ belum berjalan"
         }
-        val l = if (ShizukuShell.connected()) "✅" else "⏳"
+        val l = if (ShizukuShell.connected()) {
+            "✅ " + ShizukuShell.status()
+        } else {
+            "⏳ " + ShizukuShell.lastError.ifEmpty { "menyambung..." }
+        }
         sv.text = "Overlay: $o\nShizuku: $s\nLayanan tombol: $l"
     }
 
@@ -166,14 +191,16 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun slider(name: String, minV: Int, maxV: Int, value: Int, onDone: (Int) -> Unit) {
-        val label = tv("$name: $value%", 14f)
+    private fun slider(
+        name: String, minV: Int, maxV: Int, value: Int, unit: String = "%", onDone: (Int) -> Unit
+    ) {
+        val label = tv("$name: $value$unit", 14f)
         val sb = SeekBar(this)
         sb.max = maxV - minV
         sb.progress = value - minV
         sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
-                label.text = "$name: ${p + minV}%"
+                label.text = "$name: ${p + minV}$unit"
             }
 
             override fun onStartTrackingTouch(s: SeekBar?) {}
