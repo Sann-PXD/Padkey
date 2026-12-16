@@ -4,12 +4,17 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import rikka.shizuku.Shizuku
 
 object ShizukuShell {
     @Volatile private var svc: IKeyService? = null
     @Volatile private var binding = false
+    @Volatile var lastError = ""
+    private val main = Handler(Looper.getMainLooper())
+    private var args: Shizuku.UserServiceArgs? = null
 
     fun binderAlive(): Boolean = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
 
@@ -22,6 +27,7 @@ object ShizukuShell {
         override fun onServiceConnected(n: ComponentName?, b: IBinder?) {
             svc = if (b != null && b.pingBinder()) IKeyService.Stub.asInterface(b) else null
             binding = false
+            lastError = if (svc == null) "binder layanan mati" else ""
         }
 
         override fun onServiceDisconnected(n: ComponentName?) {
@@ -30,18 +36,52 @@ object ShizukuShell {
         }
     }
 
+    private fun makeArgs(ctx: Context): Shizuku.UserServiceArgs {
+        return Shizuku.UserServiceArgs(ComponentName(ctx.packageName, KeyService::class.java.name))
+            .processNameSuffix("keys")
+            .daemon(false)
+            .version(3)
+    }
+
     fun connect(ctx: Context) {
         if (svc != null || binding || !ready()) return
         binding = true
         try {
-            val args = Shizuku.UserServiceArgs(ComponentName(ctx.packageName, KeyService::class.java.name))
-                .processNameSuffix("keys")
-                .daemon(false)
-                .version(2)
-            Shizuku.bindUserService(args, conn)
-        } catch (_: Throwable) {
+            val a = makeArgs(ctx)
+            args = a
+            Shizuku.bindUserService(a, conn)
+            main.postDelayed({
+                if (svc == null && binding) {
+                    binding = false
+                    lastError = "timeout: layanan tidak merespons"
+                }
+            }, 6000)
+        } catch (t: Throwable) {
             binding = false
+            lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
         }
+    }
+
+    fun reset(ctx: Context) {
+        try {
+            val a = args
+            if (a != null) Shizuku.unbindUserService(a, conn, true)
+        } catch (_: Throwable) {
+        }
+        svc = null
+        binding = false
+        lastError = ""
+        connect(ctx)
+    }
+
+    fun status(): String {
+        val s = svc ?: return "belum tersambung"
+        return try { s.status() } catch (t: Throwable) { "error: " + t.javaClass.simpleName }
+    }
+
+    fun fps(): String? {
+        val s = svc ?: return null
+        return try { s.fpsInfo() } catch (_: Throwable) { null }
     }
 
     fun send(action: Int, code: Int, meta: Int, source: Int): Boolean {
